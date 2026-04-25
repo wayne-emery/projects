@@ -1,0 +1,10 @@
+# Local scratch space for syncing project subfolders to their standalone GitHub mirrors.
+# Contents are managed by tools/sync-standalone-mirror.sh.
+_mirror/
+.standalone-mirror/
+.standalone-mirrors/
+
+# OS / editor noise
+.DS_Store
+*.swp
+.idea/
