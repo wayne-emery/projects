@@ -5,23 +5,24 @@
 # Each top-level project folder (e.g. `01-rag-document-chat/`) is also published
 # as its own standalone public repo on GitHub for portfolio visibility.
 #
-# This script keeps the standalone mirror in sync with the canonical copy by:
-#   1. rsync-ing the project subfolder into a scratch dir (`_mirror/<name>/`)
-#   2. Initializing a git repo there on first run
-#   3. Committing + force-pushing to the matching GitHub repo
+# Strategy: each run is a CLEAN SNAPSHOT.
+#   1. Wipe `_mirror/<project>/` if it exists.
+#   2. rsync the project subfolder into a fresh `_mirror/<project>/`.
+#   3. git init a brand new repo there.
+#   4. Single commit + force-push to the matching `wayne-emery/<project>` repo.
+#
+# This intentionally squashes history on every sync. The standalone repo is a
+# mirror, not a history. If you want preserved history, switch to
+# `git subtree split` instead of this script.
 #
 # Usage:
 #   tools/sync-standalone-mirror.sh 01-rag-document-chat
-#   tools/sync-standalone-mirror.sh 01-rag-document-chat "feat: add streaming responses"
+#   tools/sync-standalone-mirror.sh 01-rag-document-chat "feat: add streaming"
 #
 # Defaults:
 #   - GitHub owner: $GITHUB_USER (falls back to "wayne-emery")
 #   - Commit message: "Sync from monorepo: <YYYY-MM-DD HH:MM>"
-#   - Auth: uses $HOMEBREW_GITHUB_API_TOKEN if HTTPS push needs auth
-#
-# The mirror history is intentionally squashed on each sync (--force-with-lease).
-# This keeps the public repo clean and reflects the current state of the canonical
-# copy. If you ever want preserved history, switch to `git subtree split`.
+#   - Auth: uses $HOMEBREW_GITHUB_API_TOKEN if set, otherwise git prompts.
 
 set -euo pipefail
 
@@ -46,19 +47,24 @@ if [[ ! -d "$SRC_DIR" ]]; then
   exit 1
 fi
 
+# Refuse to operate if MIRROR_DIR is somehow inside another git repo's working tree
+# OTHER than the monorepo. This is paranoia against accidental clobbering.
+if [[ "$MIRROR_DIR" != "$MONOREPO_ROOT/_mirror/$PROJECT" ]]; then
+  echo "Error: refusing to run with unexpected MIRROR_DIR=$MIRROR_DIR" >&2
+  exit 1
+fi
+
 echo "→ Project:     $PROJECT"
 echo "→ Source:      $SRC_DIR"
 echo "→ Mirror:      $MIRROR_DIR"
 echo "→ Remote:      $REMOTE_URL"
 echo
 
+# Always start from a clean slate. The mirror is a derived artifact.
+rm -rf "$MIRROR_DIR"
 mkdir -p "$MIRROR_DIR"
 
-# Clean stale files in mirror so deletions in source propagate.
-# --delete removes anything in MIRROR_DIR that doesn't exist in SRC_DIR.
-# --filter='protect .git' keeps the mirror's own git history alive.
-rsync -a --delete \
-  --filter='protect /.git' \
+rsync -a \
   --exclude='.git' \
   --exclude='node_modules' \
   --exclude='.venv' \
@@ -73,25 +79,19 @@ rsync -a --delete \
 
 echo "✓ rsync complete"
 
-cd "$MIRROR_DIR"
+# All git commands below MUST be scoped strictly to MIRROR_DIR via -C and
+# explicit GIT_DIR / GIT_WORK_TREE so they cannot accidentally walk up to the
+# parent monorepo's .git directory.
+export GIT_DIR="$MIRROR_DIR/.git"
+export GIT_WORK_TREE="$MIRROR_DIR"
 
-if [[ ! -d .git ]]; then
-  echo "→ First-time setup: initializing git in mirror"
-  git init -b main
-  git remote add origin "$REMOTE_URL"
-fi
+git init -b main "$MIRROR_DIR"
+git -C "$MIRROR_DIR" remote add origin "$REMOTE_URL"
+git -C "$MIRROR_DIR" config user.name  "$(git -C "$MONOREPO_ROOT" config user.name)"
+git -C "$MIRROR_DIR" config user.email "$(git -C "$MONOREPO_ROOT" config user.email)"
 
-# Ensure remote URL is correct (in case GITHUB_USER changed).
-git remote set-url origin "$REMOTE_URL"
-
-git add -A
-
-if git diff --cached --quiet; then
-  echo "✓ No changes to push"
-  exit 0
-fi
-
-git commit -m "$COMMIT_MSG"
+git -C "$MIRROR_DIR" add -A
+git -C "$MIRROR_DIR" commit -m "$COMMIT_MSG"
 
 # Build a push URL with token if available, so non-interactive runs work.
 PUSH_URL="$REMOTE_URL"
@@ -99,10 +99,10 @@ if [[ -n "${HOMEBREW_GITHUB_API_TOKEN:-}" ]]; then
   PUSH_URL="https://${GITHUB_USER}:${HOMEBREW_GITHUB_API_TOKEN}@github.com/${GITHUB_USER}/${PROJECT}.git"
 fi
 
-# --force-with-lease so we always reflect the canonical state.
-# Safer than --force because it refuses to clobber unexpected remote changes.
 echo "→ Pushing to $REMOTE_URL"
-git push --force-with-lease "$PUSH_URL" main 2>&1 | sed "s|${HOMEBREW_GITHUB_API_TOKEN:-NEVER_MATCH_THIS}|***|g"
+# --force because we always squash to a single snapshot commit.
+git -C "$MIRROR_DIR" push --force "$PUSH_URL" main 2>&1 \
+  | sed "s|${HOMEBREW_GITHUB_API_TOKEN:-NEVER_MATCH_THIS}|***|g"
 
 echo
 echo "✓ Synced $PROJECT → https://github.com/${GITHUB_USER}/${PROJECT}"
